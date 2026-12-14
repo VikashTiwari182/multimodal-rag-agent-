@@ -1,0 +1,176 @@
+import logging
+
+from llm.client import generate_response
+from llm.prompts import ( SYSTEM_PROMPT, build_chunk_summary_prompt, build_final_summary_prompt, build_group_summary_prompt)
+
+from llm.tokenizer import count_chat_tokens
+
+REDUCE_INPUT_TOKEN_BUDGET = 6000
+REDUCE_OUTPUT_TOKENS = 1200
+
+logger = logging.getLogger(__name__)
+
+
+def summarize_chunks(chunks):
+    """
+    Generate individual summaries for transcript chunks.
+    """
+    if not chunks:
+        raise ValueError("No transcript chunks provided.")
+
+    chunk_summaries = []
+
+    for chunk in chunks:
+
+        logger.info(
+            "Summarizing chunk %s",
+            chunk["chunk_id"]
+        )
+
+        user_prompt = build_chunk_summary_prompt(chunk)
+
+        summary = generate_response(
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            temperature=0.2,
+            max_tokens=1200
+        )
+
+        chunk_summaries.append({
+            "chunk_id": chunk["chunk_id"],
+            "start": chunk["start"],
+            "end": chunk["end"],
+            "summary": summary
+        })
+
+        logger.info(
+            "Chunk %s summarized successfully",
+            chunk["chunk_id"]
+        )
+
+    return chunk_summaries
+
+
+# grouping each chunk summaries with estimated input token size is 6000 
+def group_summaries_by_tokens(summaries):
+    """
+    Group summaries according to estimated prompt tokens.
+
+    Each generated group stays within the configured
+    reduction input budget.
+    """
+
+    if not summaries:
+        raise ValueError("No summaries provided.")
+
+    groups = []
+    current_group = []
+
+    for item in summaries:
+        candidate_group = current_group + [item]
+
+        candidate_prompt = build_final_summary_prompt(candidate_group)
+
+        estimated_tokens = count_chat_tokens(SYSTEM_PROMPT, candidate_prompt)
+
+        if estimated_tokens <= REDUCE_INPUT_TOKEN_BUDGET:
+            current_group = candidate_group
+        else:
+            if not current_group:
+                raise ValueError(
+                    "A single summary exceeds the reduction "
+                    "token budget. Reduce its size first."
+                )
+            groups.append(current_group)
+
+            current_group=[item]
+            single_prompt = build_final_summary_prompt(current_group)
+
+            single_tokens = count_chat_tokens(SYSTEM_PROMPT, single_prompt)
+
+            if single_tokens > REDUCE_INPUT_TOKEN_BUDGET:
+                raise ValueError(
+                    "A single summary exceeds the reduction "
+                    "token budget. Reduce its size first."
+                )
+
+    if current_group:
+        groups.append(current_group)
+
+    return groups
+
+
+def summarize_group(group, group_id):
+    """
+    Summarize one group of summaries.
+    """
+
+    prompt = build_group_summary_prompt(group)
+
+    summary = generate_response(
+        system_prompt=SYSTEM_PROMPT,
+        user_prompt=prompt,
+        temperature=0.2,
+        max_tokens=REDUCE_OUTPUT_TOKENS
+    )
+
+    return {
+        "chunk_id": group_id,
+        "start": group[0]["start"],
+        "end": group[-1]["end"],
+        "summary": summary
+    }
+
+def generate_hierarchical_summary(chunk_summaries):
+    if not chunk_summaries:
+        raise ValueError("No chunk summaries provided.")
+
+    current_summaries = chunk_summaries
+    level = 1
+
+    MAX_REDUCTION_LEVELS = 10     
+
+    
+
+
+def generate_final_summary(chunk_summaries):
+    """
+    Combine individual chunk summaries
+    into one complete video summary.
+    """
+
+    if not chunk_summaries:
+        raise ValueError("No chunk summaries provided.")
+
+    logger.info("Generating final video summary")
+
+    user_prompt = build_final_summary_prompt(chunk_summaries)
+
+    final_summary = generate_response(
+        system_prompt=SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        temperature=0.2,
+        max_tokens=2500
+    )
+
+    logger.info("Final summary generated successfully")
+
+    return final_summary
+
+def summarize_video(chunks):
+    """
+    Complete video summarization pipeline.
+    """
+
+    logger.info("Starting video summarization")
+
+    # Summarize individual chunks
+    chunk_summaries = summarize_chunks(chunks)
+
+    # Combine individual summaries
+    final_summary = generate_final_summary(chunk_summaries)
+
+    return {
+        "final_summary": final_summary,
+        "chunk_summaries": chunk_summaries
+    }
