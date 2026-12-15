@@ -123,3 +123,25 @@ Transcript:
 
 Generate the key points.
 """
+
+
+def build_structured_summary_prompt(final_summary):
+
+    return f"""
+Convert the following consolidated video summary
+into the required structured JSON format.
+
+Requirements:
+- Provide a meaningful video title.
+- Extract important topics.
+- Explain each topic.
+- Maintain the original meaning.
+- Do not invent information.
+- Do not invent precise timestamps.
+- Use Beginner, Intermediate or Advanced
+  for difficulty_level.
+
+Consolidated video summary:
+
+{final_summary}
+"""

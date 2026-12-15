@@ -1,9 +1,13 @@
 import logging
 
 from llm.client import generate_response
-from llm.prompts import ( SYSTEM_PROMPT, build_chunk_summary_prompt, build_final_summary_prompt, build_group_summary_prompt)
+from llm.prompts import ( SYSTEM_PROMPT, build_chunk_summary_prompt, build_final_summary_prompt, build_group_summary_prompt, build_structured_summary_prompt)
 
 from llm.tokenizer import count_chat_tokens
+
+import json
+from pydantic import ValidationError
+from llm.schemas import (VideoSummary, VIDEO_SUMMARY_JSON_SCHEMA)
 
 REDUCE_INPUT_TOKEN_BUDGET = 6000
 REDUCE_OUTPUT_TOKENS = 1200
@@ -69,7 +73,7 @@ def group_summaries_by_tokens(summaries):
     for item in summaries:
         candidate_group = current_group + [item]
 
-        candidate_prompt = build_final_summary_prompt(candidate_group)
+        candidate_prompt = build_group_summary_prompt(candidate_group)
 
         estimated_tokens = count_chat_tokens(SYSTEM_PROMPT, candidate_prompt)
 
@@ -84,7 +88,7 @@ def group_summaries_by_tokens(summaries):
             groups.append(current_group)
 
             current_group=[item]
-            single_prompt = build_final_summary_prompt(current_group)
+            single_prompt = build_group_summary_prompt(current_group)
 
             single_tokens = count_chat_tokens(SYSTEM_PROMPT, single_prompt)
 
@@ -138,7 +142,11 @@ def generate_hierarchical_summary(chunk_summaries):
         #everything fits in one groups len(grp)=1;
         if(len(groups)==1):
             final_prompt = build_final_summary_prompt(groups[0])
+            final_tokens = count_chat_tokens(SYSTEM_PROMPT,final_prompt)
 
+            if final_tokens > REDUCE_INPUT_TOKEN_BUDGET:
+                raise ValueError("Final summary prompt exceeds the reduction budget.")
+            
             final_summary = generate_response(
                     system_prompt=SYSTEM_PROMPT,
                     user_prompt=final_prompt,
@@ -176,20 +184,80 @@ def generate_final_summary(chunk_summaries):
     logger.info("Generating final video summary")
     return generate_hierarchical_summary(chunk_summaries)
 
+
+def generate_structured_summary(user_prompt):
+
+    response_format = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "video_summary",
+            "strict": True,
+            "schema": VIDEO_SUMMARY_JSON_SCHEMA
+        }
+    }
+
+    # Get the COMPLETE Groq response object
+    response = generate_response(
+        system_prompt=SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        temperature=0.2,
+        max_tokens=2500,
+        response_format=response_format,
+        return_full_response=True
+    )
+
+    
+    choice = response.choices[0]
+
+    
+    if choice.finish_reason != "stop":
+        raise ValueError(f"Incomplete LLM response: {choice.finish_reason}")
+
+    
+    raw_response = choice.message.content
+
+    
+    if not raw_response:
+        raise ValueError("Groq returned an empty response.")
+
+    
+    try:
+        parsed_data = json.loads(raw_response)
+
+        validated_data = VideoSummary.model_validate(parsed_data)
+
+        return validated_data
+
+    except json.JSONDecodeError as error:
+        logger.exception("Groq returned invalid JSON")
+        raise ValueError(
+            "Unable to parse structured AI response."
+        ) from error
+
+    except ValidationError as error:
+        logger.exception("AI response failed validation")
+        raise ValueError(
+            "AI response did not match application schema."
+        ) from error
+
+
 def summarize_video(chunks):
-    """
-    Complete video summarization pipeline.
-    """
 
     logger.info("Starting video summarization")
 
-    # Summarize individual chunks
+    #Summarize individual chunks
     chunk_summaries = summarize_chunks(chunks)
 
-    # Combine individual summaries
+    #Hierarchical reduction
     final_summary = generate_final_summary(chunk_summaries)
 
+    #Convert consolidated summary into structured output
+    structured_prompt = build_structured_summary_prompt(final_summary)
+
+    structured_summary = generate_structured_summary(structured_prompt)
+
     return {
-        "final_summary": final_summary,
+        "final_summary": structured_summary.summary,
+        "structured_summary": structured_summary.model_dump(),
         "chunk_summaries": chunk_summaries
     }

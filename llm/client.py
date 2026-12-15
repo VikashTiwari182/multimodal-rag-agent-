@@ -69,7 +69,7 @@ def calculate_delay(attempt):
 MAX_CONTEXT_TOKENS = int(os.getenv("MAX_CONTEXT_TOKENS", "131072"))
 CONTEXT_SAFETY_MARGIN = 256
 
-def generate_response(system_prompt, user_prompt, temperature=0.2, max_tokens=2000):
+def generate_response(system_prompt, user_prompt, temperature=0.2, max_tokens=2000,  response_format=None, return_full_response=False):
     """
     Generate an LLM response with retry handling.
     """
@@ -94,9 +94,9 @@ def generate_response(system_prompt, user_prompt, temperature=0.2, max_tokens=20
                 MAX_ATTEMPTS
             )
 
-            response = client.chat.completions.create(
-                model=MODEL,
-                messages=[
+            request_args = {
+                "model": MODEL,
+                "messages": [
                     {
                         "role": "system",
                         "content": system_prompt
@@ -106,9 +106,14 @@ def generate_response(system_prompt, user_prompt, temperature=0.2, max_tokens=20
                         "content": user_prompt
                     }
                 ],
-                temperature=temperature,
-                max_tokens=max_tokens
-            )
+                "temperature": temperature,
+                "max_tokens": max_tokens
+            }
+
+            if response_format is not None:
+                request_args["response_formate"]=response_format
+
+            response = client.chat.completions.create(**request_args)
 
             logger.info("Groq request successful")
 
@@ -119,6 +124,9 @@ def generate_response(system_prompt, user_prompt, temperature=0.2, max_tokens=20
                     response.usage.completion_tokens,
                     response.usage.total_tokens
                 )
+
+            if return_full_response:
+                return response
 
             return response.choices[0].message.content
 

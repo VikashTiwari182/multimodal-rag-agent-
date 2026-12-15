@@ -1,45 +1,47 @@
 
-from llm.summarizer import summarize_video
+from llm.summarizer import group_summaries_by_tokens
+from llm.prompts import (
+    SYSTEM_PROMPT,
+    build_group_summary_prompt
+)
+from llm.tokenizer import count_chat_tokens
 
-# Sample transcript chunks
-chunks = [
-    {
-        "chunk_id": 1,
-        "start": 0,
-        "end": 300,
-        "text": """
-        Machine learning is a branch of artificial
-        intelligence. It allows computers to learn
-        patterns from data without explicit programming.
+# Generate sample summaries without calling Groq
+summaries = []
 
-        There are three major types:
-        supervised learning, unsupervised learning
-        and reinforcement learning.
-        """
-    },
-    {
-        "chunk_id": 2,
-        "start": 300,
-        "end": 600,
-        "text": """
-        Supervised learning uses labeled datasets.
+for i in range(1, 31):
+    summaries.append({
+        "chunk_id": i,
+        "start": (i - 1) * 300,
+        "end": i * 300,
+        "summary": (
+            f"Chunk {i}: This section explains "
+            "machine learning concepts, algorithms, "
+            "training data, model evaluation and "
+            "important examples. "
+        ) * 8
+    })
 
-        Classification predicts categories,
-        such as spam or not spam.
+groups = group_summaries_by_tokens(summaries)
 
-        Regression predicts continuous values,
-        such as house prices.
-        """
-    }
-]
+print("Total summaries:", len(summaries))
+print("Total groups:", len(groups))
 
-result = summarize_video(chunks)
+for i, group in enumerate(groups, start=1):
 
-print("\nFINAL VIDEO SUMMARY")
-print(result["final_summary"])
+    prompt = build_group_summary_prompt(group)
 
-print("\nINDIVIDUAL CHUNK SUMMARIES")
+    tokens = count_chat_tokens(
+        SYSTEM_PROMPT,
+        prompt
+    )
 
-for item in result["chunk_summaries"]:
-    print(f"\nChunk {item['chunk_id']}")
-    print(item["summary"])
+    print(
+        f"Group {i}: "
+        f"{len(group)} summaries, "
+        f"{tokens} estimated tokens"
+    )
+
+    assert tokens <= 6000
+
+print("\nAll groups passed token-budget validation!")
