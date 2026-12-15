@@ -130,7 +130,38 @@ def generate_hierarchical_summary(chunk_summaries):
 
     MAX_REDUCTION_LEVELS = 10     
 
-    
+    while level <= MAX_REDUCTION_LEVELS:
+        logger.info("Starting reduction level %s with %s summaries", level, len(current_summaries))
+        groups=group_summaries_by_tokens(current_summaries)
+        logger.info("Created %s groups at level %s", len(groups),level)
+
+        #everything fits in one groups len(grp)=1;
+        if(len(groups)==1):
+            final_prompt = build_final_summary_prompt(groups[0])
+
+            final_summary = generate_response(
+                    system_prompt=SYSTEM_PROMPT,
+                    user_prompt=final_prompt,
+                    temperature=0.2,
+                    max_tokens=2500
+                )
+            logger.info("Final summary generated")
+
+            return final_summary
+        
+        # Reduce each group independently
+        next_level_summaries = []
+        for group_id, group in enumerate(groups, start=1):
+            logger.info("Summarizing group %s of level %s", group_id, level)
+            group_summary = summarize_group(group, group_id)
+            next_level_summaries.append(group_summary)
+        
+        # Moving to the next reduction level
+        current_summaries = next_level_summaries
+
+        level += 1
+    raise RuntimeError("Maximum hierarchical reduction levels exceeded.")
+
 
 
 def generate_final_summary(chunk_summaries):
@@ -143,19 +174,7 @@ def generate_final_summary(chunk_summaries):
         raise ValueError("No chunk summaries provided.")
 
     logger.info("Generating final video summary")
-
-    user_prompt = build_final_summary_prompt(chunk_summaries)
-
-    final_summary = generate_response(
-        system_prompt=SYSTEM_PROMPT,
-        user_prompt=user_prompt,
-        temperature=0.2,
-        max_tokens=2500
-    )
-
-    logger.info("Final summary generated successfully")
-
-    return final_summary
+    return generate_hierarchical_summary(chunk_summaries)
 
 def summarize_video(chunks):
     """
