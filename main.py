@@ -11,7 +11,7 @@ from chunking import chunk_transcript
 from llm.summarizer import summarize_video
 
 
-def generate_ai_summary(final_data):
+def generate_ai_summary(final_data, video_id):
     """
     Generate AI summaries from the saved transcript.
     """
@@ -22,7 +22,7 @@ def generate_ai_summary(final_data):
     # start chunking -> converting text into token
     chunks = chunk_transcript(segments)
 
-    result = summarize_video(chunks)
+    result = summarize_video(chunks, video_id)
 
     final_data["ai_summary"] = {
         "status": "completed",
@@ -99,7 +99,7 @@ def main():
         else:
             print("\nGenerating AI summary...")
             try:
-                final_data = generate_ai_summary(final_data)
+                final_data = generate_ai_summary(final_data, video_id)
                 save_transcript(video_id, final_data)
             except Exception as error:
                 logger.exception("AI summarization failed for %s", video_id)

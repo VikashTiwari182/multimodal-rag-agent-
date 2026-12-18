@@ -9,50 +9,79 @@ import json
 from pydantic import ValidationError
 from llm.schemas import (VideoSummary, VIDEO_SUMMARY_JSON_SCHEMA)
 
+from llm.checkpoint import (load_checkpoint, save_checkpoint)
+
 REDUCE_INPUT_TOKEN_BUDGET = 6000
 REDUCE_OUTPUT_TOKENS = 1200
 
 logger = logging.getLogger(__name__)
 
 
-def summarize_chunks(chunks):
-    """
-    Generate individual summaries for transcript chunks.
-    """
-    if not chunks:
-        raise ValueError("No transcript chunks provided.")
+from llm.checkpoint import (
+    load_checkpoint,
+    save_checkpoint
+)
 
-    chunk_summaries = []
+
+def summarize_chunks(chunks, video_id):
+
+    checkpoint = load_checkpoint(video_id)
+
+    if checkpoint is None:
+
+        checkpoint = {
+            "video_id": video_id,
+            "status": "processing",
+            "stage": "chunk_summarization",
+            "completed_chunks": {},
+            "completed_groups": {},
+            "structured_summary": None
+        }
+
+        save_checkpoint(video_id, checkpoint)
+
+    chunk_summaries = checkpoint["completed_chunks"]
 
     for chunk in chunks:
 
-        logger.info(
-            "Summarizing chunk %s",
-            chunk["chunk_id"]
-        )
+        chunk_id = str(chunk["chunk_id"])
 
-        user_prompt = build_chunk_summary_prompt(chunk)
+        # Skip already completed chunks
+        if chunk_id in chunk_summaries:
+            logger.info("Skipping completed chunk: %s",chunk_id)
+            continue
+
+        logger.info("Processing chunk: %s",chunk_id)
+
+        prompt = build_chunk_summary_prompt(chunk)
 
         summary = generate_response(
             system_prompt=SYSTEM_PROMPT,
-            user_prompt=user_prompt,
+            user_prompt=prompt,
             temperature=0.2,
-            max_tokens=1200
+            max_tokens=2000
         )
 
-        chunk_summaries.append({
+        result = {
             "chunk_id": chunk["chunk_id"],
             "start": chunk["start"],
             "end": chunk["end"],
             "summary": summary
-        })
+        }
 
-        logger.info(
-            "Chunk %s summarized successfully",
-            chunk["chunk_id"]
-        )
+        # Store the successful result
+        chunk_summaries[chunk_id] = result
 
-    return chunk_summaries
+        # Save progress immediately
+        checkpoint["completed_chunks"] = chunk_summaries
+
+        save_checkpoint(video_id, checkpoint)
+
+    
+    return [
+        chunk_summaries[str(chunk["chunk_id"])]
+        for chunk in chunks
+    ]
 
 
 # grouping each chunk summaries with estimated input token size is 6000 
@@ -241,12 +270,12 @@ def generate_structured_summary(user_prompt):
         ) from error
 
 
-def summarize_video(chunks):
+def summarize_video(chunks, video_id):
 
     logger.info("Starting video summarization")
 
     #Summarize individual chunks
-    chunk_summaries = summarize_chunks(chunks)
+    chunk_summaries = summarize_chunks(chunks, video_id)
 
     #Hierarchical reduction
     final_summary = generate_final_summary(chunk_summaries)
