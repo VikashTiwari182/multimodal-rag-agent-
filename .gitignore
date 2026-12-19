@@ -7,3 +7,4 @@ downloads/
 logs/
 transcripts/
 __pycache__/
+checkpoints/

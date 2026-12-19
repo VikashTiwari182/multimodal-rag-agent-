@@ -27,13 +27,7 @@ def save_checkpoint(video_id, data):
 
     try:
 
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=CHECKPOINT_DIR,
-            suffix=".tmp",
-            delete=False
-        ) as file:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CHECKPOINT_DIR,suffix=".tmp",delete=False) as file:
 
             temp_path = file.name
 
@@ -44,17 +38,11 @@ def save_checkpoint(video_id, data):
 
         os.replace(temp_path, file_path)
 
-        logger.info(
-            "Checkpoint saved for video: %s",
-            video_id
-        )
+        logger.info("Checkpoint saved for video: %s",video_id)
 
     except (OSError, TypeError, ValueError):
 
-        logger.exception(
-            "Failed to save checkpoint: %s",
-            video_id
-        )
+        logger.exception("Failed to save checkpoint: %s",video_id)
 
         if temp_path and os.path.exists(temp_path):
             try:

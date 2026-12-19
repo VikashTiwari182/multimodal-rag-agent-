@@ -1,4 +1,6 @@
 import logging
+import hashlib
+import json
 
 from llm.client import generate_response
 from llm.prompts import ( SYSTEM_PROMPT, build_chunk_summary_prompt, build_final_summary_prompt, build_group_summary_prompt, build_structured_summary_prompt)
@@ -11,16 +13,43 @@ from llm.schemas import (VideoSummary, VIDEO_SUMMARY_JSON_SCHEMA)
 
 from llm.checkpoint import (load_checkpoint, save_checkpoint)
 
+
 REDUCE_INPUT_TOKEN_BUDGET = 6000
 REDUCE_OUTPUT_TOKENS = 1200
 
 logger = logging.getLogger(__name__)
 
 
-from llm.checkpoint import (
-    load_checkpoint,
-    save_checkpoint
-)
+from llm.checkpoint import (load_checkpoint,save_checkpoint)
+
+REDUCTION_PROMPT_VERSION = "1"
+
+
+def generate_group_key(level, group):
+
+    group_data = [
+        {
+            "chunk_id": item["chunk_id"],
+            "start": item["start"],
+            "end": item["end"],
+            "summary": item["summary"]
+        }
+        for item in group
+    ]
+
+    payload = {
+        "level": level,
+        "prompt_version": REDUCTION_PROMPT_VERSION,
+        "group": group_data
+    }
+
+    serialized = json.dumps(payload,sort_keys=True,ensure_ascii=False)
+
+    fingerprint = hashlib.sha256(
+        serialized.encode("utf-8")
+    ).hexdigest()
+
+    return f"level_{level}_{fingerprint}"
 
 
 def summarize_chunks(chunks, video_id):
@@ -35,7 +64,9 @@ def summarize_chunks(chunks, video_id):
             "stage": "chunk_summarization",
             "completed_chunks": {},
             "completed_groups": {},
-            "structured_summary": None
+            "structured_summary": None,
+            "final_summary": None,
+            "pipeline_version": "1.0"
         }
 
         save_checkpoint(video_id, checkpoint)
@@ -154,9 +185,15 @@ def summarize_group(group, group_id):
         "summary": summary
     }
 
-def generate_hierarchical_summary(chunk_summaries):
+def generate_hierarchical_summary(chunk_summaries, video_id):
     if not chunk_summaries:
         raise ValueError("No chunk summaries provided.")
+
+    checkpoint = load_checkpoint(video_id)
+
+    if checkpoint is None:
+        raise ValueError("Checkpoint not found.")
+
 
     current_summaries = chunk_summaries
     level = 1
@@ -170,6 +207,10 @@ def generate_hierarchical_summary(chunk_summaries):
 
         #everything fits in one groups len(grp)=1;
         if(len(groups)==1):
+            if checkpoint.get("final_summary"):
+                logger.info("Reusing saved final summary")
+                return checkpoint["final_summary"]
+            
             final_prompt = build_final_summary_prompt(groups[0])
             final_tokens = count_chat_tokens(SYSTEM_PROMPT,final_prompt)
 
@@ -182,15 +223,30 @@ def generate_hierarchical_summary(chunk_summaries):
                     temperature=0.2,
                     max_tokens=2500
                 )
+
+            checkpoint["final_summary"] = final_summary
+            checkpoint["stage"] = "structured_generation"
             logger.info("Final summary generated")
+            save_checkpoint(video_id, checkpoint)
 
             return final_summary
         
         # Reduce each group independently
         next_level_summaries = []
         for group_id, group in enumerate(groups, start=1):
-            logger.info("Summarizing group %s of level %s", group_id, level)
-            group_summary = summarize_group(group, group_id)
+            group_key = generate_group_key(level,group)
+
+            if group_key in checkpoint["completed_groups"]:
+                logger.info("Reusing completed group: %s",group_key)
+                group_summary = checkpoint["completed_groups"][group_key]
+            else:
+                logger.info("Summarizing group %s of level %s", group_id, level)
+                group_summary = summarize_group(group, group_id)
+
+                checkpoint["completed_groups"][group_key] = group_summary
+                checkpoint["stage"] = "hierarchical_reduction"
+                save_checkpoint(video_id, checkpoint)
+
             next_level_summaries.append(group_summary)
         
         # Moving to the next reduction level
@@ -201,7 +257,7 @@ def generate_hierarchical_summary(chunk_summaries):
 
 
 
-def generate_final_summary(chunk_summaries):
+def generate_final_summary(chunk_summaries, video_id):
     """
     Combine individual chunk summaries
     into one complete video summary.
@@ -211,12 +267,25 @@ def generate_final_summary(chunk_summaries):
         raise ValueError("No chunk summaries provided.")
 
     logger.info("Generating final video summary")
-    return generate_hierarchical_summary(chunk_summaries)
+    return generate_hierarchical_summary(chunk_summaries, video_id)
 
 
-def generate_structured_summary(user_prompt):
+def generate_structured_summary(user_prompt, video_id):
 
-    response_format = {
+    checkpoint = load_checkpoint(video_id)
+
+    if checkpoint is None:
+        raise ValueError("Checkpoint not found.")
+
+    if checkpoint.get("structured_summary"):
+
+        logger.info("Reusing saved structured summary")
+
+        return VideoSummary.model_validate(
+            checkpoint["structured_summary"]
+        )
+
+    response_formate = {
         "type": "json_schema",
         "json_schema": {
             "name": "video_summary",
@@ -231,7 +300,7 @@ def generate_structured_summary(user_prompt):
         user_prompt=user_prompt,
         temperature=0.2,
         max_tokens=2500,
-        response_format=response_format,
+        response_format=response_formate,
         return_full_response=True
     )
 
@@ -254,6 +323,12 @@ def generate_structured_summary(user_prompt):
         parsed_data = json.loads(raw_response)
 
         validated_data = VideoSummary.model_validate(parsed_data)
+        checkpoint["structured_summary"] = (validated_data.model_dump(mode="json"))
+
+        checkpoint["status"] = "completed"
+        checkpoint["stage"] = "completed"
+
+        save_checkpoint(video_id, checkpoint)
 
         return validated_data
 
@@ -278,12 +353,12 @@ def summarize_video(chunks, video_id):
     chunk_summaries = summarize_chunks(chunks, video_id)
 
     #Hierarchical reduction
-    final_summary = generate_final_summary(chunk_summaries)
+    final_summary = generate_final_summary(chunk_summaries, video_id)
 
     #Convert consolidated summary into structured output
     structured_prompt = build_structured_summary_prompt(final_summary)
 
-    structured_summary = generate_structured_summary(structured_prompt)
+    structured_summary = generate_structured_summary(structured_prompt, video_id)
 
     return {
         "final_summary": structured_summary.summary,

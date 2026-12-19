@@ -111,7 +111,7 @@ def generate_response(system_prompt, user_prompt, temperature=0.2, max_tokens=20
             }
 
             if response_format is not None:
-                request_args["response_formate"]=response_format
+                request_args["response_format"]=response_format
 
             response = client.chat.completions.create(**request_args)
 
