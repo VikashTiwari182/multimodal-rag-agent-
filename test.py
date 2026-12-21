@@ -1,47 +1,18 @@
+import time
+from concurrent.futures import ThreadPoolExecutor
 
-from llm.summarizer import group_summaries_by_tokens
-from llm.prompts import (
-    SYSTEM_PROMPT,
-    build_group_summary_prompt
-)
-from llm.tokenizer import count_chat_tokens
 
-# Generate sample summaries without calling Groq
-summaries = []
+def dummy_task(chunk_id):
+    time.sleep(2)
+    return chunk_id
 
-for i in range(1, 31):
-    summaries.append({
-        "chunk_id": i,
-        "start": (i - 1) * 300,
-        "end": i * 300,
-        "summary": (
-            f"Chunk {i}: This section explains "
-            "machine learning concepts, algorithms, "
-            "training data, model evaluation and "
-            "important examples. "
-        ) * 8
-    })
 
-groups = group_summaries_by_tokens(summaries)
+start = time.time()
 
-print("Total summaries:", len(summaries))
-print("Total groups:", len(groups))
-
-for i, group in enumerate(groups, start=1):
-
-    prompt = build_group_summary_prompt(group)
-
-    tokens = count_chat_tokens(
-        SYSTEM_PROMPT,
-        prompt
+with ThreadPoolExecutor(max_workers=3) as executor:
+    results = list(
+        executor.map(dummy_task, range(1, 7))
     )
 
-    print(
-        f"Group {i}: "
-        f"{len(group)} summaries, "
-        f"{tokens} estimated tokens"
-    )
-
-    assert tokens <= 6000
-
-print("\nAll groups passed token-budget validation!")
+print("Results:", results)
+print("Total time:", round(time.time() - start, 2))

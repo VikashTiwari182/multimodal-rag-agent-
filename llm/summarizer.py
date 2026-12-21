@@ -21,8 +21,10 @@ logger = logging.getLogger(__name__)
 
 
 from llm.checkpoint import (load_checkpoint,save_checkpoint)
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 REDUCTION_PROMPT_VERSION = "1"
+MAX_WORKERS=3
 
 
 def generate_group_key(level, group):
@@ -51,6 +53,28 @@ def generate_group_key(level, group):
 
     return f"level_{level}_{fingerprint}"
 
+def summarize_single_chunk(chunk):
+
+    logger.info(
+        "Summarizing chunk: %s",
+        chunk["chunk_id"]
+    )
+
+    prompt = build_chunk_summary_prompt(chunk)
+
+    summary = generate_response(
+        system_prompt=SYSTEM_PROMPT,
+        user_prompt=prompt,
+        temperature=0.2,
+        max_tokens=2000
+    )
+
+    return {
+        "chunk_id": chunk["chunk_id"],
+        "start": chunk["start"],
+        "end": chunk["end"],
+        "summary": summary
+    }
 
 def summarize_chunks(chunks, video_id):
 
@@ -73,41 +97,41 @@ def summarize_chunks(chunks, video_id):
 
     chunk_summaries = checkpoint["completed_chunks"]
 
-    for chunk in chunks:
+    pending_chunks = [chunk for chunk in chunks if str(chunk["chunk_id"]) not in chunk_summaries]
 
-        chunk_id = str(chunk["chunk_id"])
+    logger.info(
+        "Total chunks: %s | Completed: %s | Pending: %s",
+        len(chunks),
+        len(chunk_summaries),
+        len(pending_chunks)
+    )
 
-        # Skip already completed chunks
-        if chunk_id in chunk_summaries:
-            logger.info("Skipping completed chunk: %s",chunk_id)
-            continue
-
-        logger.info("Processing chunk: %s",chunk_id)
-
-        prompt = build_chunk_summary_prompt(chunk)
-
-        summary = generate_response(
-            system_prompt=SYSTEM_PROMPT,
-            user_prompt=prompt,
-            temperature=0.2,
-            max_tokens=2000
-        )
-
-        result = {
-            "chunk_id": chunk["chunk_id"],
-            "start": chunk["start"],
-            "end": chunk["end"],
-            "summary": summary
+    first_error = None
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        future_to_chunk = {
+            executor.submit(summarize_single_chunk,  chunk): chunk
+            for chunk in pending_chunks
         }
 
-        # Store the successful result
-        chunk_summaries[chunk_id] = result
+        for future in as_completed(future_to_chunk):
+            chunk = future_to_chunk[future]
 
-        # Save progress immediately
-        checkpoint["completed_chunks"] = chunk_summaries
+            try:
+                result=future.result()
+                chunk_id = str(result["chunk_id"])
+                chunk_summaries[chunk_id] = result
+                checkpoint["completed_chunks"] = chunk_summaries
+                save_checkpoint(video_id, checkpoint)
+                logger.info("Chunk %s saved successfully",chunk_id)
 
-        save_checkpoint(video_id, checkpoint)
+            except Exception as error:
+                logger.exception("Failed to process chunk %s",chunk["chunk_id"])
 
+                if first_error is None:
+                    first_error = error
+
+        if first_error is not None:
+            raise RuntimeError("Some chunks failed. Completed chunks have been saved.") from first_error
     
     return [
         chunk_summaries[str(chunk["chunk_id"])]
