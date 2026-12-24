@@ -306,28 +306,113 @@ def group_summaries_by_tokens(summaries):
     return groups
 
 
-def summarize_group(group, group_id):
+async def summarize_group(group, group_id, level, client, semaphore, rate_limiter):
     """
     Summarize one group of summaries.
     """
+    async with semaphore:
+        logger.info("Processing level %s group %s", level, group_id)
+        prompt = build_group_summary_prompt(group)
 
-    prompt = build_group_summary_prompt(group)
+        summary = await generate_response_async(
+            client=client,
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=prompt,
+            temperature=0.2,
+            max_tokens=REDUCE_OUTPUT_TOKENS,
+            rate_limiter=rate_limiter
+        )
 
-    summary = generate_response(
-        system_prompt=SYSTEM_PROMPT,
-        user_prompt=prompt,
-        temperature=0.2,
-        max_tokens=REDUCE_OUTPUT_TOKENS
-    )
+        return {
+            "chunk_id": group_id,
+            "start": group[0]["start"],
+            "end": group[-1]["end"],
+            "summary": summary
+        }
 
-    return {
-        "chunk_id": group_id,
-        "start": group[0]["start"],
-        "end": group[-1]["end"],
-        "summary": summary
-    }
 
-def generate_hierarchical_summary(chunk_summaries, video_id):
+async def summarize_groups(groups, level, video_id, checkpoint, client, semaphore, rate_limiter):
+    completed_groups = checkpoint.setdefault("completed_groups", {})
+
+    ordered_keys = []
+    tasks = []
+
+    for group_id, group in enumerate(groups, start=1):
+        group_key=generate_group_key(level, group)
+
+        ordered_keys.append(group_key)
+        if group_key in completed_groups:
+            logger.info("Reusing level %s group %s", level, group_id)
+
+        else:
+            task=summarize_group(group, group_id, level, client, semaphore, rate_limiter)
+            tasks.append((group_key, task))
+
+    async def run_and_identify(group_key, task):
+        res=await task
+        return group_key, res
+
+    running_task=[run_and_identify(group_key, task) for group_key, task in tasks]
+    first_error=None
+    
+    for completed_task in asyncio.as_completed(running_task):
+        try:
+            group_key, result = await completed_task
+            completed_groups[group_key] = result
+            checkpoint["completed_groups"] = completed_groups
+            checkpoint["stage"] ="hierarchical_reduction"
+            save_checkpoint(video_id, checkpoint)
+            logger.info("Level %s group %s saved", level, result["chunk_id"])
+        except Exception as error:
+            logger.exception(
+                "Reduction group failed at level %s",
+                level
+            )
+    
+            if first_error is None:
+                first_error = error
+    
+    if first_error is not None:
+        raise RuntimeError(f"Some groups failed at reduction level {level}. "
+            "Completed groups were checkpointed."
+        ) from first_error
+    
+    return [completed_groups[group_key] for group_key in ordered_keys]
+
+
+
+async def generate_final_summary_async( group, video_id, checkpoint, client, semaphore, rate_limiter):
+    if checkpoint.get("final_summary"):
+        logger.info("Reusing saved final summary")
+        return checkpoint["final_summary"]
+
+    final_prompt = build_final_summary_prompt(group)
+    final_tokens = count_chat_tokens(SYSTEM_PROMPT,final_prompt)
+
+    if final_tokens > REDUCE_INPUT_TOKEN_BUDGET:
+        raise ValueError("Final summary prompt exceeds " "the reduction budget.")
+
+    async with semaphore:
+        final_summary = await generate_response_async(
+            client=client,
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=final_prompt,
+            temperature=0.2,
+            max_tokens=2500,
+            rate_limiter=rate_limiter
+        )
+
+    checkpoint["final_summary"] = final_summary
+
+    checkpoint["stage"] = "structured_generation"
+
+    save_checkpoint(video_id, checkpoint)
+
+    logger.info("Final summary generated")
+    return final_summary
+
+
+async def generate_hierarchical_summary(chunk_summaries, video_id):
     if not chunk_summaries:
         raise ValueError("No chunk summaries provided.")
 
@@ -336,80 +421,60 @@ def generate_hierarchical_summary(chunk_summaries, video_id):
     if checkpoint is None:
         raise ValueError("Checkpoint not found.")
 
+    if checkpoint.get("final_summary"):
+        logger.info("Reusing saved final summary")
+        return checkpoint["final_summary"]
+
 
     current_summaries = chunk_summaries
     level = 1
 
-    MAX_REDUCTION_LEVELS = 10     
+    MAX_REDUCTION_LEVELS = 10
+    semaphore = asyncio.Semaphore(MAX_WORKERS)
 
-    while level <= MAX_REDUCTION_LEVELS:
-        logger.info("Starting reduction level %s with %s summaries", level, len(current_summaries))
-        groups=group_summaries_by_tokens(current_summaries)
-        logger.info("Created %s groups at level %s", len(groups),level)
+    async with create_async_client() as client:     
+        while level <= MAX_REDUCTION_LEVELS:
+            logger.info("Starting reduction level %s with %s summaries", level, len(current_summaries))
+            groups=group_summaries_by_tokens(current_summaries)
+            logger.info("Created %s groups at level %s", len(groups),level)
 
-        #everything fits in one groups len(grp)=1;
-        if(len(groups)==1):
-            if checkpoint.get("final_summary"):
-                logger.info("Reusing saved final summary")
-                return checkpoint["final_summary"]
-            
-            final_prompt = build_final_summary_prompt(groups[0])
-            final_tokens = count_chat_tokens(SYSTEM_PROMPT,final_prompt)
-
-            if final_tokens > REDUCE_INPUT_TOKEN_BUDGET:
-                raise ValueError("Final summary prompt exceeds the reduction budget.")
-            
-            final_summary = generate_response(
-                    system_prompt=SYSTEM_PROMPT,
-                    user_prompt=final_prompt,
-                    temperature=0.2,
-                    max_tokens=2500
+            #everything fits in one groups len(grp)=1;
+            if(len(groups)==1):
+                return await generate_final_summary_async(
+                    group=groups[0],
+                    video_id=video_id,
+                    checkpoint=checkpoint,
+                    client=client,
+                    semaphore=semaphore,
+                    rate_limiter=rate_limiter
                 )
+            
+            # Reduce each group independently
+            next_level_summaries = (
+                await summarize_groups(
+                    groups=groups,
+                    level=level,
+                    video_id=video_id,
+                    checkpoint=checkpoint,
+                    client=client,
+                    semaphore=semaphore,
+                    rate_limiter=rate_limiter
+                )
+            )
+            
+            # Moving to the next reduction level
+            current_summaries = next_level_summaries
+            level += 1
 
-            checkpoint["final_summary"] = final_summary
-            checkpoint["stage"] = "structured_generation"
-            logger.info("Final summary generated")
-            save_checkpoint(video_id, checkpoint)
-
-            return final_summary
-        
-        # Reduce each group independently
-        next_level_summaries = []
-        for group_id, group in enumerate(groups, start=1):
-            group_key = generate_group_key(level,group)
-
-            if group_key in checkpoint["completed_groups"]:
-                logger.info("Reusing completed group: %s",group_key)
-                group_summary = checkpoint["completed_groups"][group_key]
-            else:
-                logger.info("Summarizing group %s of level %s", group_id, level)
-                group_summary = summarize_group(group, group_id)
-
-                checkpoint["completed_groups"][group_key] = group_summary
-                checkpoint["stage"] = "hierarchical_reduction"
-                save_checkpoint(video_id, checkpoint)
-
-            next_level_summaries.append(group_summary)
-        
-        # Moving to the next reduction level
-        current_summaries = next_level_summaries
-
-        level += 1
     raise RuntimeError("Maximum hierarchical reduction levels exceeded.")
 
 
 
-def generate_final_summary(chunk_summaries, video_id):
-    """
-    Combine individual chunk summaries
-    into one complete video summary.
-    """
+async def run_summary_pipeline(chunks, video_id):
+    chunk_summaries = await summarize_chunks_async(chunks,video_id)
+    final_summary = (await generate_hierarchical_summary(chunk_summaries, video_id))
 
-    if not chunk_summaries:
-        raise ValueError("No chunk summaries provided.")
-
-    logger.info("Generating final video summary")
-    return generate_hierarchical_summary(chunk_summaries, video_id)
+    return chunk_summaries, final_summary
 
 
 def generate_structured_summary(user_prompt, video_id):
@@ -489,15 +554,9 @@ def summarize_video(chunks, video_id):
 
     logger.info("Starting video summarization")
 
-    #Summarize individual chunks
-    chunk_summaries = asyncio.run(summarize_chunks_async(chunks, video_id))
-
-    #Hierarchical reduction
-    final_summary = generate_final_summary(chunk_summaries, video_id)
-
+    chunk_summaries, final_summary = asyncio.run(run_summary_pipeline(chunks, video_id))
     #Convert consolidated summary into structured output
     structured_prompt = build_structured_summary_prompt(final_summary)
-
     structured_summary = generate_structured_summary(structured_prompt, video_id)
 
     return {
