@@ -164,17 +164,12 @@ def generate_response(system_prompt, user_prompt, temperature=0.2, max_tokens=20
         except (APIConnectionError, APITimeoutError):
 
             if attempt == MAX_ATTEMPTS - 1:
-                logger.exception(
-                    "Groq connection failed after maximum attempts"
-                )
+                logger.exception("Groq connection failed after maximum attempts")
                 raise
 
             delay = calculate_delay(attempt)
 
-            logger.warning(
-                "Groq connection problem. Retrying in %.2f seconds",
-                delay
-            )
+            logger.warning("Groq connection problem. Retrying in %.2f seconds",delay)
 
             time.sleep(delay)
 

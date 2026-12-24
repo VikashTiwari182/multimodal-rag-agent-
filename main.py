@@ -9,6 +9,7 @@ from logger import logger
 
 from chunking import chunk_transcript
 from llm.summarizer import summarize_video
+import asyncio
 
 
 def generate_ai_summary(final_data, video_id):

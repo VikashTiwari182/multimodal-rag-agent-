@@ -1,6 +1,7 @@
 import logging
 import hashlib
 import json
+import os
 
 from llm.client import generate_response
 from llm.prompts import ( SYSTEM_PROMPT, build_chunk_summary_prompt, build_final_summary_prompt, build_group_summary_prompt, build_structured_summary_prompt)
@@ -12,6 +13,10 @@ from pydantic import ValidationError
 from llm.schemas import (VideoSummary, VIDEO_SUMMARY_JSON_SCHEMA)
 
 from llm.checkpoint import (load_checkpoint, save_checkpoint)
+import asyncio
+
+from llm.async_client import (create_async_client,generate_response_async)
+from llm.rate_limiter import AsyncRateLimiter
 
 
 REDUCE_INPUT_TOKEN_BUDGET = 6000
@@ -25,6 +30,20 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 REDUCTION_PROMPT_VERSION = "1"
 MAX_WORKERS=3
+RPM_LIMIT = int(os.getenv("GROQ_RPM_LIMIT", "10"))
+TPM_LIMIT = int(os.getenv("GROQ_TPM_LIMIT", "8000"))
+
+REQUEST_BURST = int(os.getenv("GROQ_REQUEST_BURST", "2"))
+
+TOKEN_BURST = int(os.getenv("GROQ_TOKEN_BURST", "4000"))
+rate_limiter = AsyncRateLimiter(
+    requests_per_minute=RPM_LIMIT,
+    tokens_per_minute=TPM_LIMIT,
+    request_burst=REQUEST_BURST,
+    token_burst=TOKEN_BURST
+)
+
+
 
 
 def generate_group_key(level, group):
@@ -53,6 +72,32 @@ def generate_group_key(level, group):
 
     return f"level_{level}_{fingerprint}"
 
+
+# Async summarize single chunk
+async def summarize_single_chunk_async(chunk, client, semaphore, rate_limiter):
+    async with semaphore:
+
+        logger.info("Async processing chunk %s", chunk["chunk_id"])
+
+        prompt = build_chunk_summary_prompt(chunk)
+
+        summary = await generate_response_async(
+            client=client,
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=prompt,
+            temperature=0.2,
+            max_tokens=2000,
+            rate_limiter=rate_limiter
+        )
+
+        return {
+            "chunk_id": chunk["chunk_id"],
+            "start": chunk["start"],
+            "end": chunk["end"],
+            "summary": summary
+        }
+
+
 def summarize_single_chunk(chunk):
 
     logger.info(
@@ -75,6 +120,79 @@ def summarize_single_chunk(chunk):
         "end": chunk["end"],
         "summary": summary
     }
+
+
+
+# async_summarize_chunks
+async def summarize_chunks_async(chunks, video_id):
+
+    checkpoint = load_checkpoint(video_id)
+
+    if checkpoint is None:
+        checkpoint = {
+            "video_id": video_id,
+            "pipeline_version": "1.0",
+            "status": "processing",
+            "stage": "chunk_summarization",
+            "completed_chunks": {},
+            "completed_groups": {},
+            "final_summary": None,
+            "structured_summary": None
+        }
+
+        save_checkpoint(video_id, checkpoint)
+
+    chunk_summaries = checkpoint.setdefault("completed_chunks", {})
+
+    pending_chunks = [chunk for chunk in chunks if str(chunk["chunk_id"]) not in chunk_summaries]
+
+    logger.info("Async summarization | Total: %s | Completed: %s | Pending: %s", len(chunks), len(chunk_summaries), len(pending_chunks))
+
+    if not pending_chunks:
+
+        return [
+            chunk_summaries[str(chunk["chunk_id"])]
+            for chunk in chunks
+        ]
+
+    semaphore = asyncio.Semaphore(MAX_WORKERS)
+
+    first_error = None
+
+    async with create_async_client() as client:
+
+        tasks = [
+            summarize_single_chunk_async(chunk, client,semaphore, rate_limiter)
+            for chunk in pending_chunks
+        ]
+
+        for completed_task in asyncio.as_completed(tasks):
+
+            try:
+
+                result = await completed_task
+
+                chunk_id = str(result["chunk_id"])
+
+                # Main coroutine saves the result
+                chunk_summaries[chunk_id] = result
+
+                checkpoint["completed_chunks"] = chunk_summaries
+
+                save_checkpoint(video_id, checkpoint)
+
+                logger.info("Async chunk %s saved",chunk_id)
+
+            except Exception as error:
+
+                logger.exception("Async chunk processing failed")
+                if first_error is None:
+                    first_error = error
+
+    if first_error is not None:
+        raise RuntimeError("Some asynchronous chunks failed. ""Completed results were checkpointed.") from first_error
+
+    return [chunk_summaries[str(chunk["chunk_id"])] for chunk in chunks]
 
 def summarize_chunks(chunks, video_id):
 
@@ -358,9 +476,7 @@ def generate_structured_summary(user_prompt, video_id):
 
     except json.JSONDecodeError as error:
         logger.exception("Groq returned invalid JSON")
-        raise ValueError(
-            "Unable to parse structured AI response."
-        ) from error
+        raise ValueError("Unable to parse structured AI response.") from error
 
     except ValidationError as error:
         logger.exception("AI response failed validation")
@@ -374,7 +490,7 @@ def summarize_video(chunks, video_id):
     logger.info("Starting video summarization")
 
     #Summarize individual chunks
-    chunk_summaries = summarize_chunks(chunks, video_id)
+    chunk_summaries = asyncio.run(summarize_chunks_async(chunks, video_id))
 
     #Hierarchical reduction
     final_summary = generate_final_summary(chunk_summaries, video_id)
