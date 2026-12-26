@@ -1,3 +1,5 @@
+from dotenv import load_dotenv
+load_dotenv(override=True)
 import logging
 import hashlib
 import json
@@ -17,9 +19,9 @@ import asyncio
 
 from llm.async_client import (create_async_client,generate_response_async)
 from llm.rate_limiter import AsyncRateLimiter
+from llm.metrics import PipelineMetrics
 
 
-REDUCE_INPUT_TOKEN_BUDGET = 6000
 REDUCE_OUTPUT_TOKENS = 1200
 
 logger = logging.getLogger(__name__)
@@ -43,6 +45,11 @@ rate_limiter = AsyncRateLimiter(
     token_burst=TOKEN_BURST
 )
 
+FINAL_OUTPUT_TOKENS = 2500
+SAFETY_MARGIN = 500
+
+REDUCE_INPUT_TOKEN_BUDGET = int(rate_limiter.token_capacity - FINAL_OUTPUT_TOKENS - SAFETY_MARGIN)
+logger.warning("Token capacity=%s | reduce budget=%s",rate_limiter.token_capacity, REDUCE_INPUT_TOKEN_BUDGET)
 
 
 
@@ -381,7 +388,7 @@ async def summarize_groups(groups, level, video_id, checkpoint, client, semaphor
 
 
 
-async def generate_final_summary_async( group, video_id, checkpoint, client, semaphore, rate_limiter):
+async def generate_final_summary( group, video_id, checkpoint, client, semaphore, rate_limiter):
     if checkpoint.get("final_summary"):
         logger.info("Reusing saved final summary")
         return checkpoint["final_summary"]
@@ -398,7 +405,7 @@ async def generate_final_summary_async( group, video_id, checkpoint, client, sem
             system_prompt=SYSTEM_PROMPT,
             user_prompt=final_prompt,
             temperature=0.2,
-            max_tokens=2500,
+            max_tokens=final_tokens,
             rate_limiter=rate_limiter
         )
 
@@ -440,7 +447,7 @@ async def generate_hierarchical_summary(chunk_summaries, video_id):
 
             #everything fits in one groups len(grp)=1;
             if(len(groups)==1):
-                return await generate_final_summary_async(
+                return await generate_final_summary(
                     group=groups[0],
                     video_id=video_id,
                     checkpoint=checkpoint,
@@ -470,9 +477,13 @@ async def generate_hierarchical_summary(chunk_summaries, video_id):
 
 
 
-async def run_summary_pipeline(chunks, video_id):
-    chunk_summaries = await summarize_chunks_async(chunks,video_id)
-    final_summary = (await generate_hierarchical_summary(chunk_summaries, video_id))
+async def run_summary_pipeline(chunks, video_id, metrics):
+
+    with metrics.measure("chunk_summarization"):
+        chunk_summaries = await summarize_chunks_async(chunks,video_id)
+
+    with metrics.measure("hierarchical_reduction"):
+        final_summary = (await generate_hierarchical_summary(chunk_summaries, video_id))
 
     return chunk_summaries, final_summary
 
@@ -554,13 +565,22 @@ def summarize_video(chunks, video_id):
 
     logger.info("Starting video summarization")
 
-    chunk_summaries, final_summary = asyncio.run(run_summary_pipeline(chunks, video_id))
-    #Convert consolidated summary into structured output
-    structured_prompt = build_structured_summary_prompt(final_summary)
-    structured_summary = generate_structured_summary(structured_prompt, video_id)
+    metrics=PipelineMetrics()
+    metrics.increment("total_chunks", len(chunks))
 
-    return {
-        "final_summary": structured_summary.summary,
-        "structured_summary": structured_summary.model_dump(),
-        "chunk_summaries": chunk_summaries
-    }
+    try:
+        with metrics.measure("total_pipeline"):
+            chunk_summaries, final_summary = asyncio.run(run_summary_pipeline(chunks, video_id, metrics))
+            #Convert consolidated summary into structured output
+            structured_prompt = build_structured_summary_prompt(final_summary)
+
+        with metrics.measure("structured_generation"):
+            structured_summary = generate_structured_summary(structured_prompt, video_id)
+
+        return {
+            "final_summary": structured_summary.summary,
+            "structured_summary": structured_summary.model_dump(),
+            "chunk_summaries": chunk_summaries
+        }
+    finally:
+        metrics.log_report()

@@ -82,6 +82,7 @@ async def generate_response_async(client, system_prompt, user_prompt, temperatur
     for attempt in range(MAX_ATTEMPTS):
 
         if rate_limiter is not None:
+            logger.info("Estimated=%s | max_tokens=%s | capacity=%s", estimated_tokens, max_tokens, rate_limiter.token_capacity)
             await rate_limiter.acquire(estimated_tokens)
         try:
             logger.info("Async Groq request. Attempt %s/%s",attempt + 1,MAX_ATTEMPTS)

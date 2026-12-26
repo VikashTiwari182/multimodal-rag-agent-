@@ -1,6 +1,10 @@
 import asyncio
 import time
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 
 class AsyncRateLimiter:
 
@@ -14,7 +18,7 @@ class AsyncRateLimiter:
 
         self.request_capacity = min(request_burst,requests_per_minute)
 
-        self.token_capacity = self.token_capacity = min(token_burst,tokens_per_minute) if token_burst is not None else tokens_per_minute
+        self.token_capacity = min(token_burst,tokens_per_minute) if token_burst is not None else tokens_per_minute
 
         if self.request_capacity < 1:
             raise ValueError("Request burst must be at least 1.")
@@ -76,4 +80,14 @@ class AsyncRateLimiter:
                 token_wait = max(0, (estimated_tokens - self.available_tokens)/self.token_rate)
                 wait_time = max(request_wait, token_wait)
 
+            logger.info(
+                "Rate limiter waiting %.2f seconds "
+                "| Available requests: %.2f "
+                "| Available tokens: %.2f "
+                "| Required tokens: %s",
+                wait_time,
+                self.request_tokens,
+                self.available_tokens,
+                estimated_tokens
+            )
             await asyncio.sleep(wait_time)
